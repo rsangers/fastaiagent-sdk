@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
 from collections.abc import AsyncGenerator, Callable, Sequence
@@ -38,6 +39,8 @@ from fastaiagent.multimodal.image import Image as MultimodalImage
 from fastaiagent.multimodal.pdf import PDF as MultimodalPDF  # noqa: N811
 from fastaiagent.multimodal.types import ContentPart, normalize_input
 from fastaiagent.tool.base import Tool
+
+logger = logging.getLogger(__name__)
 
 AgentInput = str | MultimodalImage | MultimodalPDF | list[ContentPart]
 
@@ -158,13 +161,14 @@ class Agent:
             data = json.loads(clean)
             return self.output_type.model_validate(data)
         except Exception:
+            logger.debug("Failed to parse LLM output into output_type", exc_info=True)
             return None
 
     def run(
         self,
         input: AgentInput,
         *,
-        context: RunContext | None = None,
+        context: RunContext[Any] | None = None,
         trace: bool = True,
         execution_id: str | None = None,
         **kwargs: Any,
@@ -188,7 +192,7 @@ class Agent:
         self,
         input: AgentInput,
         *,
-        context: RunContext | None = None,
+        context: RunContext[Any] | None = None,
         trace: bool = True,
         execution_id: str | None = None,
         **kwargs: Any,
@@ -210,7 +214,7 @@ class Agent:
         self,
         input: AgentInput,
         *,
-        context: RunContext | None = None,
+        context: RunContext[Any] | None = None,
         execution_id: str | None = None,
         **kwargs: Any,
     ) -> AgentResult:
@@ -221,6 +225,7 @@ class Agent:
         tracer = get_tracer()
         with tracer.start_as_current_span(f"agent.{self.name}") as span:
             span.set_attribute("agent.name", self.name)
+            span.set_attribute("fastaiagent.framework", "fastaiagent")
             # Span attributes must be primitives — coerce multimodal input
             # to a readable text summary.
             normalized_input_parts: list[ContentPart] = (
@@ -264,7 +269,7 @@ class Agent:
                         )
             except Exception:
                 # Trace persistence must never fail the agent run.
-                pass
+                logger.debug("Failed to persist input attachments", exc_info=True)
 
             # Reconstruction metadata for ForkedReplay.arerun (always captured —
             # structural, not payload).
@@ -285,7 +290,7 @@ class Agent:
                         span.set_attribute("agent.system_prompt", resolved_prompt)
                 except Exception:
                     # Callable system_prompt that needs context — best-effort only.
-                    pass
+                    logger.debug("Failed to resolve system prompt for trace", exc_info=True)
 
             result = await self._arun_core(
                 input, context=context, execution_id=execution_id, **kwargs
@@ -304,7 +309,7 @@ class Agent:
         self,
         input: AgentInput,
         *,
-        context: RunContext | None = None,
+        context: RunContext[Any] | None = None,
         execution_id: str | None = None,
         _resumed_messages: list[Message] | None = None,
         _start_iteration: int = 0,
@@ -430,8 +435,9 @@ class Agent:
         self,
         input: AgentInput,
         *,
-        context: RunContext | None = None,
+        context: RunContext[Any] | None = None,
         trace: bool = True,
+        execution_id: str | None = None,
         **kwargs: Any,
     ) -> AsyncGenerator[StreamEvent, None]:
         """Async streaming execution — yields StreamEvent objects as tokens arrive.
@@ -442,11 +448,18 @@ class Agent:
         Runs input guardrails before streaming begins. Output guardrails
         run after streaming completes. Memory is updated at the end.
 
+        When the agent has middleware or a checkpointer configured, those
+        are forwarded to :func:`stream_tool_loop` so middleware hooks fire
+        and checkpoints are written during streaming — matching the behavior
+        of :meth:`arun`.
+
         Example:
             async for event in agent.astream("Hello"):
                 if isinstance(event, TextDelta):
                     print(event.text, end="", flush=True)
         """
+        exec_id = execution_id or str(uuid.uuid4())
+
         input_text = (
             input
             if isinstance(input, str)
@@ -464,34 +477,62 @@ class Agent:
         if response_format is not None:
             kwargs["response_format"] = response_format
 
-        # Stream tool loop — yields events to caller
-        accumulated_text = ""
-        async for event in stream_tool_loop(
-            llm=self.llm,
-            messages=messages,
-            tools=self.tools,
-            max_iterations=self.config.max_iterations,
-            tool_choice=self.config.tool_choice,
-            context=context,
-            guardrails=self.guardrails or None,
-            **kwargs,
-        ):
-            if isinstance(event, TextDelta):
-                accumulated_text += event.text
-            yield event
+        # Middleware context shared across the whole run.
+        mw_ctx: MiddlewareContext | None = None
+        if self._mw_pipeline:
+            mw_ctx = MiddlewareContext(run_context=context, agent_name=self.name)
 
-        output = accumulated_text
+        # Set up execution-scoped ContextVars so interrupt() / @idempotent
+        # can find the active execution + checkpointer.
+        exec_token = _execution_id.set(exec_id)
+        parent_path = _agent_path.get()
+        new_path = (
+            f"{parent_path}/{self._agent_path_label}" if parent_path else self._agent_path_label
+        )
+        ap_token = _agent_path.set(new_path)
+        cp_token = _current_checkpointer.set(self._checkpointer)
 
-        # Execute output guardrails
-        if self.guardrails:
-            await execute_guardrails(self.guardrails, output, GuardrailPosition.output)
+        if self._checkpointer is not None:
+            self._checkpointer.setup()
 
-        # Store in memory (text summary for multimodal inputs).
-        if self.memory:
-            self.memory.add(UserMessage(input_text))
-            from fastaiagent.llm.message import AssistantMessage
+        try:
+            # Stream tool loop — yields events to caller
+            accumulated_text = ""
+            async for event in stream_tool_loop(
+                llm=self.llm,
+                messages=messages,
+                tools=self.tools,
+                max_iterations=self.config.max_iterations,
+                tool_choice=self.config.tool_choice,
+                context=context,
+                guardrails=self.guardrails or None,
+                mw_pipeline=self._mw_pipeline if self._mw_pipeline else None,
+                mw_ctx=mw_ctx,
+                checkpointer=self._checkpointer,
+                execution_id=exec_id,
+                agent_name=self.name,
+                **kwargs,
+            ):
+                if isinstance(event, TextDelta):
+                    accumulated_text += event.text
+                yield event
 
-            self.memory.add(AssistantMessage(output))
+            output = accumulated_text
+
+            # Execute output guardrails
+            if self.guardrails:
+                await execute_guardrails(self.guardrails, output, GuardrailPosition.output)
+
+            # Store in memory (text summary for multimodal inputs).
+            if self.memory:
+                self.memory.add(UserMessage(input_text))
+                from fastaiagent.llm.message import AssistantMessage
+
+                self.memory.add(AssistantMessage(output))
+        finally:
+            _current_checkpointer.reset(cp_token)
+            _agent_path.reset(ap_token)
+            _execution_id.reset(exec_token)
 
     def resume(
         self,
@@ -601,7 +642,12 @@ class Agent:
             latest = latest_opt
 
         raw_msgs = latest.state_snapshot.get("messages", [])
-        messages: list[Message] = [Message.model_validate(m) for m in raw_msgs]
+        # Use the multimodal-aware deserializer so messages whose content
+        # contains base64-encoded Image / PDF parts are rehydrated back into
+        # dataclass instances before the LLM client sees them on resume.
+        from fastaiagent.agent.executor import _deserialize_messages
+
+        messages: list[Message] = _deserialize_messages(raw_msgs)
         start_iteration = int(latest.state_snapshot.get("turn", 0))
         is_tool_boundary = "/tool:" in latest.node_id
 
@@ -722,7 +768,12 @@ class Agent:
             )
 
     def stream(
-        self, input: str, *, context: RunContext | None = None, trace: bool = True, **kwargs: Any
+        self,
+        input: str,
+        *,
+        context: RunContext[Any] | None = None,
+        trace: bool = True,
+        **kwargs: Any,
     ) -> AgentResult:
         """Synchronous streaming — collects stream into AgentResult.
 
@@ -746,14 +797,14 @@ class Agent:
 
         return run_sync(_collect())
 
-    def _resolve_system_prompt(self, context: RunContext | None = None) -> str:
+    def _resolve_system_prompt(self, context: RunContext[Any] | None = None) -> str:
         """Resolve system_prompt to a string. Calls it if callable."""
         if callable(self.system_prompt):
             return self.system_prompt(context)
         return self.system_prompt
 
     def _build_messages(
-        self, input: AgentInput, context: RunContext | None = None
+        self, input: AgentInput, context: RunContext[Any] | None = None
     ) -> list[Message]:
         """Build the message array for the LLM.
 

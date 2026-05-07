@@ -38,8 +38,16 @@ const PromptsPage = lazy(() =>
 const PromptEditorPage = lazy(() =>
   import("@/pages/PromptEditorPage").then((m) => ({ default: m.PromptEditorPage }))
 );
+const PlaygroundPage = lazy(() =>
+  import("@/pages/PlaygroundPage").then((m) => ({ default: m.PlaygroundPage }))
+);
 const GuardrailsPage = lazy(() =>
   import("@/pages/GuardrailsPage").then((m) => ({ default: m.GuardrailsPage }))
+);
+const GuardrailEventDetailPage = lazy(() =>
+  import("@/pages/GuardrailEventDetailPage").then((m) => ({
+    default: m.GuardrailEventDetailPage,
+  }))
 );
 const AgentsPage = lazy(() =>
   import("@/pages/AgentsPage").then((m) => ({ default: m.AgentsPage }))
@@ -47,8 +55,16 @@ const AgentsPage = lazy(() =>
 const AgentDetailPage = lazy(() =>
   import("@/pages/AgentDetailPage").then((m) => ({ default: m.AgentDetailPage }))
 );
-const CompareTracesPage = lazy(() =>
-  import("@/pages/stubs").then((m) => ({ default: m.CompareTracesPage }))
+const TraceComparePage = lazy(() =>
+  import("@/pages/TraceComparePage").then((m) => ({ default: m.TraceComparePage }))
+);
+const DatasetsPage = lazy(() =>
+  import("@/pages/DatasetsPage").then((m) => ({ default: m.DatasetsPage }))
+);
+const DatasetDetailPage = lazy(() =>
+  import("@/pages/DatasetDetailPage").then((m) => ({
+    default: m.DatasetDetailPage,
+  }))
 );
 const AnalyticsPage = lazy(() =>
   import("@/pages/AnalyticsPage").then((m) => ({ default: m.AnalyticsPage }))
@@ -167,7 +183,7 @@ export default function App() {
                 path="/traces/compare"
                 element={
                   <Suspense fallback={<PageFallback />}>
-                    <CompareTracesPage />
+                    <TraceComparePage />
                   </Suspense>
                 }
               />
@@ -212,6 +228,22 @@ export default function App() {
                 }
               />
               <Route
+                path="/datasets"
+                element={
+                  <Suspense fallback={<PageFallback />}>
+                    <DatasetsPage />
+                  </Suspense>
+                }
+              />
+              <Route
+                path="/datasets/:name"
+                element={
+                  <Suspense fallback={<PageFallback />}>
+                    <DatasetDetailPage />
+                  </Suspense>
+                }
+              />
+              <Route
                 path="/prompts"
                 element={
                   <Suspense fallback={<PageFallback />}>
@@ -228,10 +260,26 @@ export default function App() {
                 }
               />
               <Route
+                path="/playground"
+                element={
+                  <Suspense fallback={<PageFallback />}>
+                    <PlaygroundPage />
+                  </Suspense>
+                }
+              />
+              <Route
                 path="/guardrails"
                 element={
                   <Suspense fallback={<PageFallback />}>
                     <GuardrailsPage />
+                  </Suspense>
+                }
+              />
+              <Route
+                path="/guardrail-events/:eventId"
+                element={
+                  <Suspense fallback={<PageFallback />}>
+                    <GuardrailEventDetailPage />
                   </Suspense>
                 }
               />

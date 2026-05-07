@@ -5,6 +5,680 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-05-06
+
+MINOR — Trace Learning Loop. Adds a new public module (`fastaiagent.learn`), a new public class (`PersistentFactBlock`), a new CLI subcommand (`fastaiagent learn`), a new REST endpoint (`/api/learned_memory`), and schema migration v8 (`learned_memory` table). All additions are backward-compatible — existing call sites are byte-identical and the migration is forward-only with no future-version guard.
+
+### Added — Trace Learning Loop (`fastaiagent.learn`)
+
+- **`fastaiagent/learn/`** — new module exposing `MemoryStore`, `Fact`, `extract_facts_from_trace`, `extract_and_store`, `run_extraction`. Reads completed traces from `local.db`, extracts durable per-user / per-project / per-agent facts via an LLM, persists to the new `learned_memory` table.
+- **`fastaiagent learn` CLI** — registered in `fastaiagent/cli/main.py`. Subcommands: default action (extract over a trace window), `list` (inspect active facts), `supersede` (manual conflict resolution). PII guardrail: `--scope user` and `--scope project` require an explicit `--allow-personal` flag.
+- **`PersistentFactBlock`** — new `MemoryBlock` subclass in `fastaiagent/agent/memory_blocks.py`, exported from `fastaiagent.agent` and the top-level `fastaiagent` package. Loads scoped facts from `MemoryStore` and injects them as a `SystemMessage` on every render. Read-only at runtime — only the offline CLI writes new facts.
+- **Schema migration v8** — adds the `learned_memory` table (`id`, `scope`, `scope_id`, `fact`, `source_trace_id`, `confidence`, `created_at`, `superseded_by`, `project_id`) with a UNIQUE constraint on `(scope, scope_id, fact, project_id)` for idempotent inserts. `CURRENT_SCHEMA_VERSION` bumped to 8.
+- **`/api/learned_memory` REST endpoint** — read-only browse + filter (`scope`, `scope_id`, `include_superseded`) plus `/api/learned_memory/scopes` for distinct-scope listing. Registered in `fastaiagent/ui/server.py` and protected by the existing `require_session` dependency.
+
+### Added — Examples & docs
+
+- **`examples/learning-loop/`** — minimal standalone demo of the loop (seed → extract → re-inject) over a small toy agent.
+- **`examples/self-improving-research/`** — closed-loop demo wrapping the Deep Research template from v1.6.x. Walks Phase 1 (seed) → Phase 2 (learn) → Phase 3 (replay with facts injected). The deep-research template's `memory_setup.py` is now wired to use `PersistentFactBlock`.
+- **`docs/learning/`** — new "Learning from traces" doc section: index, memory-loop walkthrough, plus a new `docs/concepts/self-improving-agents.md` concept page.
+- **`docs/cli/learn.md`** — CLI reference for `fastaiagent learn`.
+- **`mkdocs.yml`** — Templates section now includes Deep Research, plus new "Learning from traces" section and CLI reference for learn.
+
+### Tests (no mocking, real LLM where applicable)
+
+- `tests/test_learn_store.py` — `MemoryStore` CRUD, dedup, scope filtering, supersede chain, migration v8 user_version verification.
+- `tests/test_persistent_fact_block.py` — render/no-render, `max_facts` cap, `refresh_every` caching, validation.
+- `tests/test_learn_extractor.py` — pure-Python trace summarization always runs; real-LLM extraction tests gated on `OPENAI_API_KEY`.
+- `tests/test_ui_learned_memory.py` — FastAPI `TestClient` over `/api/learned_memory` (active vs superseded, scope filters, `/scopes` endpoint).
+- `tests/integration/test_self_improving_closed_loop.py` — full closed loop (gated on `OPENAI_API_KEY`).
+- `examples/learning-loop/tests/test_smoke.py` and `examples/self-improving-research/tests/test_smoke.py` — fast deterministic example smoke tests.
+
+### Breaking changes
+
+None. All additions are net-new public surface; no existing API changed signature; schema migration is forward-only and additive.
+
+## [Unreleased — v1.6.x examples & docs]
+
+### Added — Deep Research Agent template (PR A; no functional change to the published package)
+
+- **Deep Research Agent template** (`examples/deep-research-agent/`). Implements the now-canonical Scope → parallel Research → Write pattern (popularized by Open Deep Research and Anthropic's research agents) natively on fastaiagent-sdk primitives. Parallel sub-researchers are orchestrated explicitly via `asyncio.gather` over plain `Agent` instances. Includes:
+  - `tools.py` — `web_search` (Tavily / Brave / Serper / mock fallback) + `web_fetch` (httpx + stdlib HTML stripper).
+  - `topology.py` — Pydantic `ResearchBrief` / `Subtopic` / `ResearchFindings` / `Citation` schemas, scope / researcher / writer agent factories.
+  - `agent.py` — three-phase pipeline orchestrator with structured trace spans (`deep_research.session`, `deep_research.scope`, `deep_research.research`, `deep_research.write`).
+  - `spans.py` — typed helpers writing `fastaiagent.research.*` JSON payloads to span attributes so the local UI / replay tooling can reconstruct brief / plan / findings.
+  - `streaming_demo.py`, `replay_demo.py`, `eval_suite.py`, `tests/test_smoke.py`.
+  - `memory_setup.py` — placeholder hook for the Trace Learning Loop (activated in v1.7.0).
+- **`docs/flagships/`** — new "Templates" doc section (folder named `flagships/` to avoid a path conflict with mkdocs-material theme internals).
+- **`tests/integration/test_deep_research_e2e.py`** — end-to-end test for the pipeline.
+- **`fastaiagent.trace.span`** — added 7 documentation-only keys (`fastaiagent.research.*`) to `FASTAIAGENT_ATTRIBUTES`. No runtime behavior change.
+- **`fastaiagent.template.kind` marker + `set_template_kind()` helper** — generic root-span marker any flagship template can stamp on its session span (deep-research-agent uses `"deep-research"`). Lets the UI badge / filter trace lists by template without parsing span names. Pure additive; backward-compatible.
+
+## [1.6.1] - 2026-05-06
+
+PATCH — two non-breaking SDK bug fixes that surfaced while building the
+v1.6.1 wave of developer templates (`sales-sdr-agent`,
+`meeting-notes-agent`, `personal-assistant`, `harness-migration`). Both
+fixes are signature-additive; existing call sites are byte-identical.
+
+### Fixed
+
+- **`Chain.aexecute(... context=)` propagates `RunContext` through every
+  node.** Previously `Chain` had no `context=` parameter and the chain
+  executor invoked `tool.aexecute(args)` / `agent.arun(input)` without
+  forwarding the user's `RunContext`. Tools / agent nodes that declared
+  `ctx: fa.RunContext[Deps]` raised `TypeError: missing required
+  positional argument` when used inside a Chain — even though the same
+  tools worked inside a plain Agent.
+
+  - `Chain.execute / aexecute / resume / aresume` accept
+    `context: RunContext | None = None` (keyword-only) and forward to
+    `execute_chain(... run_context=context)`.
+  - `_execute_node` passes the context to `agent.arun`, `tool.aexecute`,
+    each parallel child agent, and the recursive `execute_chain` call
+    on cyclic edges. Added: `tests/test_chain_context.py` (5 tests
+    covering tool / agent / parallel / aresume / backward-compat).
+
+- **`SQLiteCheckpointer` + multimodal `Image` / `PDF` round-trip.**
+  Pydantic's `Message.model_dump(mode="json")` cannot serialize raw
+  bytes that aren't valid UTF-8. `Agent.arun([text, image])` with a
+  `SQLiteCheckpointer` therefore crashed at the first turn-boundary
+  checkpoint with `UnicodeDecodeError`.
+
+  - `_serialize_messages` now detects `Image` / `PDF` dataclasses
+    inside content lists and replaces them with their existing
+    `to_dict()` envelope (base64 + typed dict) before `model_dump`.
+    Text-only messages take the unchanged fast path.
+  - New `_deserialize_messages` rebuilds the dataclass instances from
+    the saved envelopes; `Agent.aresume` uses it instead of raw
+    `Message.model_validate` so a resumed multimodal run sees the
+    original bytes. Added: `tests/test_agent_multimodal_checkpoint.py`
+    (5 tests including a full Agent + checkpointer + Image + interrupt
+    + resume integration case).
+
+### Backward compatibility
+
+- New parameters on `Chain.execute/aexecute/resume/aresume` are
+  keyword-only with default `None`; calling without `context=` runs
+  byte-identically to v1.6.0.
+- Text-only checkpoints serialize byte-identically to v1.6.0; the new
+  `{"type": "image", "data_base64": "..."}` envelope only appears in
+  checkpoints that the previous SDK couldn't write at all (it crashed).
+- All 32 existing chain tests + 94 existing agent / chain / checkpointer
+  tests pass unchanged.
+
+## [1.6.0] - 2026-05-04
+
+MINOR bump — **universal agent harness**. FastAIAgent now wraps
+LangChain / LangGraph, CrewAI, and PydanticAI agents with the full
+Local UI / eval / guardrails / prompt registry / KB surface. Existing
+agents keep working unchanged; one `enable()` call gets them showing
+up in `.fastaiagent/local.db` alongside native traces.
+
+### Added — three framework integrations
+
+- `fastaiagent.integrations.langchain` — full rebuild from the previous
+  callback handler. New `FastAIAgentCallbackHandler` follows the
+  canonical LangChain ABI (`run_id` / `parent_run_id` threaded through
+  every callback), captures full chain / node / LLM / tool / retriever
+  spans, computes cost, and tags `fastaiagent.framework=langchain` on
+  the root.
+- `fastaiagent.integrations.crewai` — full rebuild from the previous
+  import-only stub. Hybrid interception: monkey-patches
+  `Crew.kickoff{,_async}` / `Agent.execute_task` / `Task.execute_*`
+  for structural spans, plus event-bus subscriptions
+  (`crewai.events.crewai_event_bus`) for LLM and tool spans.
+- `fastaiagent.integrations.pydanticai` — new module. Calls
+  `Agent.instrument_all()` (PydanticAI ships its own GenAI-semconv
+  instrumentation) and wraps `run` / `run_sync` / `run_stream` so the
+  root span carries the framework tag and computed cost.
+
+Each integration is idempotent (`enable()` twice is a no-op) and
+exposes the same six-function public API: `enable`, `disable`,
+`as_evaluable`, `with_guardrails`, `prompt_from_registry`,
+`kb_as_retriever` / `kb_as_tool`, `register_agent`.
+
+### Added — harness helpers
+
+- `as_evaluable(agent)` — adapts external agents to `fa.evaluate(...)`.
+  Each adapter opens an outer `eval.case` span so `trace_id` is
+  captured per case and lands on `EvalCaseRecord` for UI deep-linking.
+- `with_guardrails(agent, name=, input_guardrails=, output_guardrails=)`
+  — wraps the agent with FastAIAgent guardrails. **Block-only**: a
+  failing blocking guardrail logs a `guardrail_events` row tagged with
+  the framework *and* raises a new `GuardrailBlocked` exception
+  (defined in `fastaiagent.integrations._registry`). No redaction —
+  documented in the integration overview.
+- `prompt_from_registry(slug, agent=)` — returns a framework-native
+  prompt object (LangChain `ChatPromptTemplate` with mustache syntax,
+  raw string for CrewAI / PydanticAI). Tags the LLM span with
+  `fastaiagent.prompt.slug` / `.version` for lineage.
+- `kb_as_retriever(name, agent=)` (LangChain) / `kb_as_tool(name, agent=)`
+  (CrewAI / PydanticAI) — wraps `LocalKB` in framework-native types.
+- `register_agent(agent, name=)` — extracts model, tools, and (for
+  LangGraph + CrewAI) topology, persists to a new `external_agents`
+  SQLite table.
+
+### Added — external-agent registry (schema v7)
+
+Two new tables in `.fastaiagent/local.db`:
+
+- `external_agents` — agent metadata (name, framework, model, provider,
+  system_prompt, topology JSON, project_id).
+- `external_agent_attachments` — harness layers attached to an agent
+  (kind ∈ `guardrail` / `kb` / `prompt` / `tool`, ref_name, position,
+  version). Unique on `(agent_name, kind, ref_name, position)`.
+
+The `/api/agents/{name}/dependencies` endpoint now merges these rows
+with the in-memory `ctx.runners` lookup so external agents render in
+the Agent Detail page.
+
+### Added — Local UI framework filter
+
+- `TraceRow` gains a `framework` field, populated from
+  `fastaiagent.framework` on the root span (auto-resolved by
+  `attr(attrs, "framework")`).
+- New free-text **Framework** filter input on the Traces page. Filter
+  is pushed into SQL via `EXISTS` + `json_extract` so totals and
+  pagination reflect the filtered set, not the unfiltered total.
+  Open-ended pattern (`^[A-Za-z][A-Za-z0-9_.-]{0,63}$`) — new
+  frameworks (LangSmith, AutoGen, anything we wrap in the future)
+  filter without a UI code change.
+
+### Added — examples 55–59
+
+- `examples/55_trace_crewai.py` — auto-trace a CrewAI run.
+- `examples/56_trace_pydanticai.py` — auto-trace a PydanticAI agent
+  (Anthropic if `ANTHROPIC_API_KEY` set, OpenAI otherwise).
+- `examples/57_eval_langchain.py` — `fa.evaluate()` against a
+  LangGraph agent with `trace_id` linkage.
+- `examples/58_guardrail_pydanticai.py` — `with_guardrails()`
+  block-only demo.
+- `examples/59_register_external_agent.py` — `register_agent()` +
+  attachment helpers + dependency-endpoint round-trip.
+
+### Added — docs
+
+- `docs/integrations/overview.md` — universal harness framing +
+  feature matrix + limitations.
+- `docs/integrations/{langchain,crewai,pydanticai}.md` — full
+  per-framework guides.
+- `docs/integrations/index.md` — rewritten as redirect/index.
+- README — new "Works with LangGraph, CrewAI, PydanticAI" section.
+
+### Changed — optional extras
+
+- `langchain` extra bumped from `langchain-core>=0.2` to
+  `langchain-core>=0.3, langgraph>=0.2`. The 0.2 → 0.3 upgrade was the
+  LCEL renames; the callback ABI stayed stable across the bump. **Breaking
+  for users still on `langchain-core < 0.3`.**
+- `crewai` extra kept at `>=1.0` (spec suggested `>=0.80`; we kept the
+  stricter floor because CrewAI 1.0 is when the events bus and
+  `crewai.tools.BaseTool` stabilized).
+- New `pydanticai = ["pydantic-ai>=0.1"]` extra.
+- `[all]` extra updated to include `pydanticai`.
+
+### Changed — native FastAIAgent root spans
+
+`Agent.run`, `Chain.run`, `Swarm.run`, and `Supervisor.run` now stamp
+`fastaiagent.framework=fastaiagent` on the root span. Existing native
+traces from before 1.6 don't carry the attribute (which is fine — the
+filter treats `null` as "no framework").
+
+### Changed — pricing table
+
+Added `claude-haiku-4-5` and `claude-haiku-4` rate rows. Sonnet 4.6
+and Opus 4.7 are already covered by the existing `claude-sonnet-4` /
+`claude-opus-4` longest-prefix entries.
+
+### Fixed — old gate test updated
+
+`tests/e2e/test_gate_langchain.py::test_03_llm_lifecycle_emits_spans`
+drove the pre-1.6 broken contract (`on_llm_start` without `run_id`).
+Updated to pass `run_id` per the canonical LangChain ABI.
+
+## [1.5.1] - 2026-05-03
+
+PATCH bump — fixes the LangChain auto-tracing integration so callback
+spans actually persist, and turns the LangChain example from a
+walkthrough stub into a runnable demo.
+
+### Fixed — LangChain callback spans now persist
+
+`fastaiagent/integrations/langchain.py::FastAIAgentCallbackHandler`
+previously stashed open spans in `**kwargs`, but Python kwargs do not
+round-trip back to the matching `*_end` callback. Spans were created
+on `on_llm_start` / `on_tool_start` and never `.end()`-ed —
+`BatchSpanProcessor` only exports ended spans, so the LangChain
+integration was silently emitting nothing to `.fastaiagent/local.db`.
+
+- Track open spans on the handler instance via one LIFO stack per
+  span kind (LLM, tool). `on_llm_end` / `on_tool_end` now pop the
+  matching open span and call `.end()` on it.
+- New `on_llm_error` / `on_tool_error` hooks close the matching
+  open span on failure paths so failed runs don't leak open spans
+  either.
+- Verified end-to-end: a real `ChatOpenAI.invoke()` through the
+  handler now leaves `langchain.llm.<model>` spans in
+  `.fastaiagent/local.db` (visible via `fastaiagent traces list`).
+
+### Changed — `examples/08_trace_langchain.py` is now runnable
+
+The previous file was a walkthrough stub — every meaningful line
+commented out, just printing instructions. Replaced with a real
+script that drives `ChatOpenAI.invoke()` through the handler and
+reads back recent `langchain.*` spans from `.fastaiagent/local.db`.
+Skips cleanly when `OPENAI_API_KEY` or `langchain-openai` is not
+installed.
+
+### Docs
+
+- `docs/tutorials/trace-langchain.md` — drop the now-stale "preview"
+  caveat (spans persist now), fix the install line (`[langchain]`
+  only pulls `langchain-core`; full agents need `langchain` +
+  `langchain-openai`), note that `create_tool_calling_agent` and
+  `AgentExecutor` were removed in LangChain 1.x.
+- `docs/integrations/index.md` — same LangChain corrections, and
+  reword the CrewAI section as **runtime interop** with auto-tracing
+  not yet implemented (which is what `fastaiagent/integrations/crewai.py`
+  actually does today; the previous wording implied auto-tracing
+  was wired up).
+
+### Verification
+
+- `E2E_SKIP_PLATFORM=1 pytest tests/e2e/test_gate_langchain.py tests/e2e/test_gate_crewai.py -v` → 9 passed
+- `python examples/08_trace_langchain.py` → real LLM round-trip; `langchain.llm.ChatOpenAI` span present in `local.db` afterwards
+- `mkdocs build --strict` → clean
+- `ruff check fastaiagent/integrations/langchain.py examples/08_trace_langchain.py` → All checks passed
+
+(#62)
+
+## [1.5.0] - 2026-05-03
+
+`Agent.astream()` reaches feature parity with `Agent.run()` /
+`arun()`. Middleware hooks fire, checkpoints get written, and
+`InterruptSignal` works during streaming. **MINOR bump per SemVer
+because this adds capability to a public surface** — see "Breaking
+behavior" below for the one place existing code may visibly change.
+
+### Added — middleware, durability, and HITL during streaming
+
+`fastaiagent/agent/executor.py::stream_tool_loop` and
+`fastaiagent/agent/agent.py::Agent.astream` now plumb middleware,
+checkpointing, and interrupts through the streaming path:
+
+- **Middleware hooks**: `before_model`, `after_model`, and
+  `wrap_tool` are invoked at the same logical points as in
+  `execute_tool_loop`. A configured `ToolBudget` /
+  `TrimLongMessages` / custom `AgentMiddleware` works identically
+  for streaming and non-streaming runs.
+- **Checkpoint writes**: turn-boundary and pre-tool checkpoints are
+  persisted as the loop runs when a `Checkpointer` is configured —
+  so a process crash mid-stream can resume from the last checkpoint
+  via `chain.aresume(...)`.
+- **`InterruptSignal` handling**: `interrupt(...)` raised from
+  inside a streamed tool now pauses the run identically to
+  `arun()` and surfaces through the standard `aresume` flow.
+- New `execution_id` parameter on `Agent.astream(...)` (matches
+  `arun`).
+
+(#51, thanks @rsangers)
+
+### Fixed
+
+- `total_usage` was undefined in the `after_model` middleware path
+  added by #51, so any agent with middleware configured would crash
+  with `NameError: name 'total_usage' is not defined` on the first
+  streamed turn. Fixed by initialising `Usage()` and accumulating
+  from streamed `Usage` events as they arrive. The 4 failing
+  middleware-during-streaming tests in `test_streaming_middleware.py`
+  caught this; all 6 now pass.
+
+### Breaking behavior
+
+Strictly an additive feature, but: existing streaming code that
+configured middleware and didn't notice that it was being silently
+bypassed will start seeing the middleware applied. This is the
+intended outcome — that gap was the bug — but if your `astream()`
+runs were relying on the bypass (e.g., a `ToolBudget` that you
+expected to be enforced for `run()` but skipped for streaming), your
+behavior changes here. Most users will see correct behavior for the
+first time.
+
+### Docs
+
+- `docs/streaming/index.md` gains a "Middleware, Durability, and
+  HITL Parity (1.5.0+)" section documenting the new capability and
+  the upgrade-path note.
+
+### Verification (real, just ran on the cherry-picked + bug-fixed merge)
+
+- `ruff check fastaiagent/` → All checks passed
+- `pytest -q` (full sweep) → 1561 passed, 32 skipped, 0 failed in 228s
+  (+6 from baseline = the 6 new streaming-middleware tests in
+  `tests/test_streaming_middleware.py`)
+- `pytest tests/e2e/ -m e2e` → 200 passed, 8 skipped, 0 failed in 122s
+  (real OpenAI + Anthropic, sync + streaming, tool calls, multimodal)
+- `tsc -b` → clean
+- `vitest` → 86 passed across 20 files
+- `mkdocs build --strict` → clean
+- Examples: `12_streaming.py`, `27_middleware_tool_budget.py`,
+  `42_durability_hitl.py` all run cleanly end-to-end
+
+## [1.4.4] - 2026-05-03
+
+Observability cleanup — replace ~40 silent `except: pass` blocks
+across 32 files with `logger.debug(..., exc_info=True)` or
+`logger.warning(..., exc_info=True)` calls. **No control flow change**:
+every handler still catches and continues exactly as before.
+
+### Fixed
+
+- ~40 silent exception handlers across the SDK now log before
+  continuing, so failures in side concerns (trace persistence, JSON
+  parsing of optional span attributes, thumbnail generation, KB stats
+  queries, eval run persistence, platform processor flush, type hint
+  resolution, etc.) are diagnosable via standard Python logging
+  instead of producing zero output. (#54, thanks @rsangers)
+
+### Severity choices
+
+- `logger.warning(..., exc_info=True)` for failures where data is
+  silently lost: eval run persistence (`eval/evaluate.py`) and KB
+  stats query (`ui/routes/kb.py`).
+- `logger.debug(..., exc_info=True)` for ~38 routine/expected
+  failures: optional JSON parsing in span attributes, multimodal
+  attachment persistence, thumbnail generation, system prompt
+  resolution from callables, tool args serialization, platform
+  processor flush on disconnect, and similar best-effort paths.
+
+### Behaviour change
+
+Users at the default `INFO` log level see no change. Users with
+`logging.basicConfig(level=logging.DEBUG)` (typical for local
+debugging) will see roughly 0–40 new log messages per agent run
+depending on which side concerns failed silently before. This is
+the intended outcome — that's what `DEBUG` is for.
+
+### Files touched
+
+`agent/{agent,executor,memory}.py`, `chain/{chain,executor}.py`,
+`client.py`, `_platform/api.py`, `cli/ui.py`,
+`llm/client.py`, `integrations/{openai,anthropic}.py`,
+`kb/{local,embedding,_tracing}.py`, `kb/backends/chroma.py`,
+`tool/{function,mcp_server,rest}.py`, `multimodal/image.py`,
+`trace/{otel,attachments}.py`, `eval/{evaluate,rag}.py`,
+`prompt/registry.py`,
+`ui/routes/{agents,analytics,evals,kb,overview,traces,workflows}.py`,
+`ui/server.py`. 32 files total, +170 / -34.
+
+## [1.4.3] - 2026-05-03
+
+LLM client refactor — pure deduplication, no runtime behavior change.
+
+### Changed
+
+- `LLMClient._call_openai` and `LLMClient._stream_openai` now share a
+  new `_build_openai_body()` helper for message preparation, parameter
+  building, and header construction. Same pattern for the Anthropic
+  pair via `_build_anthropic_body()`. The "same conversion as
+  `_call_anthropic`" comment that pointed at duplicated code is gone,
+  along with ~97 lines of copy-pasted logic. Bug fixes to message
+  conversion now only need to be made in one place.
+  (#50, thanks @rsangers)
+
+### Important: Anthropic and OpenAI separation preserved
+
+The refactor only deduplicates **within** each provider (sync ↔
+stream of the same provider). Anthropic and OpenAI remain in separate
+builder methods, each preserving:
+
+- Distinct auth headers (`Authorization: Bearer` vs `x-api-key` +
+  `anthropic-version`).
+- Distinct tool formats (OpenAI's array vs Anthropic's
+  `tool_use`/`tool_result` block conversion).
+- Distinct system-prompt handling (OpenAI keeps it inline, Anthropic
+  extracts to a separate `system` field).
+- Distinct stop-sequence keys (`stop` vs `stop_sequences`).
+- Distinct `response_format` strategies (OpenAI native field vs
+  Anthropic system-prompt augmentation).
+- All other provider-specific kwargs (`max_completion_tokens`,
+  `frequency_penalty`, `seed`, `stream_options`, etc.).
+
+Verified end-to-end against real OpenAI + Anthropic APIs through the
+`tests/e2e/` quality gate (200 passed) plus the full pytest sweep
+(1554 passed).
+
+## [1.4.2] - 2026-05-03
+
+Lint + typecheck cleanup release. No runtime behavior change; the
+codebase now passes `ruff check fastaiagent/` cleanly and resolves
+22 of the 43 mypy strict-mode errors.
+
+### Changed
+
+- `ruff check fastaiagent/` is now clean. The contributor PR (#48)
+  fixed the 17 violations that existed when it was opened; this
+  release also fixes the 5 violations that 1.4.0 + 1.4.1 had
+  introduced since:
+  - `_internal/project.py`: drop unused `from typing import Any`,
+    unquote forward reference `"ProjectConfig"` (PEP 563 isn't
+    needed under `from __future__ import annotations`).
+  - `ui/routes/datasets.py`: line-wrap two long lines under 100
+    chars (multipart endpoint decorator + JSONL-import error
+    message).
+  - `ui/routes/overview.py`: drop empty `f"…"` prefix on a literal
+    SQL `WHERE` clause.
+
+### Fixed
+
+- ruff violations in 10 source files across `agent/`, `eval/`,
+  `kb/`, `llm/`, and `trace/` (#48, thanks @rsangers): import
+  sorting, unused imports, line-length wrapping, deprecated
+  `typing.Sequence`, empty f-strings, and one unused variable.
+  10 files changed, +44/-16 — purely cosmetic.
+- mypy strict-mode: 22 of 43 type errors resolved across
+  `agent/agent.py`, `agent/swarm.py`, `agent/team.py`, and
+  `cli/auth.py` (#49, thanks @rsangers). Generic `RunContext` →
+  `RunContext[Any]` in 21 method signatures, plus full type
+  annotations on `_ExitAfterHandoff.wrap_tool` matching the parent
+  class. Type annotations only — stripped at runtime, no behavior
+  change. Remaining 21 errors are in `kb/search.py`, `llm/client.py`,
+  and `integrations/` and can be addressed in a follow-up.
+
+## [1.4.1] - 2026-05-03
+
+Patch release with three small contributor PRs — two bug fixes and
+one tool-DX improvement. No schema changes; drop-in upgrade from
+1.4.0.
+
+### Fixed
+
+- `LocalKB.as_tool()` no longer truncates search results at 200
+  characters. With the default `chunk_size=512`, up to 60% of each
+  chunk's content was previously invisible to the LLM, causing
+  agents to report "I couldn't find information" for queries whose
+  answers started past character 200 of the matching chunk. The
+  full chunk content is now passed through unchanged. Added
+  regression test `test_as_tool_returns_full_chunk_content`.
+  (#47, thanks @rsangers)
+- `ForkedReplay.with_tools()` lets you pass live `Tool` instances
+  when forking a trace for rerun, fixing the case where
+  dynamically-generated tools (e.g. `kb.as_tool()`) lost their
+  callables during replay reconstruction. (#53, thanks @rsangers)
+
+### Added
+
+- `FunctionTool` now extracts parameter descriptions from
+  Google-style docstring `Args:` sections instead of falling back
+  to the parameter name. Improves the quality of tool schemas sent
+  to the LLM and downstream tool-calling behavior. Backwards-
+  compatible: tools without docstrings keep their existing
+  behavior. (#52, thanks @rsangers)
+
+## [1.4.0] - 2026-05-03
+
+### Added — Sprint 3: Trace investigation + dataset curation
+
+Three independent features that close the trace-investigation and
+eval-curation loops inside the Local UI. All three ship with real
+backend integration tests (no mocking — real FastAPI TestClient,
+real SQLite + FTS5, real `Dataset.from_jsonl()` round-trips, real
+eval framework runs), 11 Playwright screenshot evidence shots under
+`docs/ui/screenshots/sprint3-*.png`, and a runnable example each.
+
+- **Trace Comparison view** ([docs/ui/trace-comparison.md](docs/ui/trace-comparison.md))
+  at `/traces/compare?a={id}&b={id}`. Generalises Replay's "original
+  vs forked" diff to any two traces — useful for prompt A/B testing,
+  regression detection, and "why does Monday differ from Friday"
+  debugging. Server-side span alignment (name-first, position-fallback,
+  with `same` / `slower` / `faster` / `different_output` / `new_in_a` /
+  `new_in_b` row classification), summary delta cards (duration,
+  tokens, cost, span count) computed via real `_summarize_trace`,
+  expandable per-span input/output/attributes diff via
+  `react-diff-viewer-continued`. Entry points: multi-select two rows
+  on `/traces` → "Compare" in the action bar; "Compare with…" picker
+  on `/traces/{id}`. New endpoint:
+  `GET /api/traces/compare?a={id}&b={id}`. See
+  [`examples/52_trace_compare.py`](examples/52_trace_compare.py).
+- **Eval Dataset Editor** ([docs/ui/datasets.md](docs/ui/datasets.md))
+  at `/datasets` and `/datasets/{name}`. Full CRUD over the same
+  `*.jsonl` files `Dataset.from_jsonl()` already loads — list, create,
+  delete dataset; add, edit, duplicate, delete case; inline-editable
+  cells; per-dataset image upload with multimodal typed-parts shape
+  preserved on disk; JSONL import (append/replace, line-numbered
+  errors) and export; **Run eval** kicks off the existing eval
+  framework against the dataset and surfaces in `/evals`. Sidebar
+  gains a `Datasets` row under `// EVALUATION`. The Playground's
+  "Save as eval case" dialog now combos over existing datasets with
+  a `+ New` escape hatch. New endpoints under `/api/datasets/...`
+  (list, create, delete, case CRUD, import, export, image upload,
+  run-eval). See [`examples/53_dataset_editor.py`](examples/53_dataset_editor.py).
+- **Richer Trace Filtering** ([docs/ui/trace-filters.md](docs/ui/trace-filters.md))
+  on `/traces`. **FTS5-backed full-text search** across LLM prompts
+  and responses (`gen_ai.prompt`, `gen_ai.response.text`, with
+  `fastaiagent.*` namespaced fallbacks) — sub-second on 1k spans
+  (regression-tested), with LIKE fallback for legacy DBs and
+  SQLite builds without FTS5. Custom date-range picker
+  (`react-day-picker`) alongside quick ranges (15m, 1h, 24h, 7d,
+  **30d**, All). Collapsible **More filters** disclosure with
+  duration and cost ranges. Saved **filter presets** dropdown +
+  Save preset + Manage dialog (project-scoped, persisted in the
+  reused v1 `saved_filters` table). 300 ms debounced search. **URL
+  state** — every active filter mirrors into `?key=value` query
+  params, so refresh / back-forward / bookmark / share preserve
+  filter state. New `max_cost` query parameter on `/api/traces`.
+  New endpoints under `/api/filter-presets`. See
+  [`examples/54_trace_filters.py`](examples/54_trace_filters.py).
+
+### Schema — v6 migration
+
+Bumped `CURRENT_SCHEMA_VERSION` 5 → 6. Idempotent migration adds:
+
+- `span_fts` FTS5 virtual table mirroring extracted prompt/response
+  text per span, with INSERT/UPDATE/DELETE triggers on `spans` to
+  keep it in sync as the SDK writes new spans, plus a one-shot
+  bulk backfill for existing rows.
+- `project_id` column + index on the previously-unused v1
+  `saved_filters` table (now wired up by `/api/filter-presets`).
+
+Migration is gated on the SQLite build supporting FTS5 — if not,
+the migration silently no-ops the FTS table and search degrades to
+the LIKE-on-JSON path. Tested against fresh v6 DBs and against
+v5 DBs with pre-existing rows that need backfilling.
+
+### Fixed
+
+- `fastaiagent.eval.similarity.SemanticSimilarity` no longer imports
+  the missing `cosine_similarity` from `fastaiagent.kb.search`. The
+  cosine similarity is now inlined in
+  [fastaiagent/eval/similarity.py](fastaiagent/eval/similarity.py)
+  as a pure-Python helper, removing the cross-module dependency
+  that broke after the kb/search lazy-import refactor.
+- Sprint-2 `TestSchemaV5` schema-version assertion now compares
+  against `CURRENT_SCHEMA_VERSION` instead of a hard-coded `5`,
+  so future schema bumps don't break the test.
+
+## [1.3.0] - 2026-05-03
+
+### Added — Sprint 2: Local UI iteration loop
+
+Three interactive surfaces plus the discoverability and CRUD work that
+came up while validating them. All three features ship with backend
+integration tests (no mocking — real `Agent` / `Supervisor` / `Swarm` /
+`LocalKB` / OpenAI streams), Playwright screenshot evidence under
+`docs/ui/screenshots/sprint2-*.png`, and a runnable example.
+
+- **Prompt Playground** ([docs/ui/playground.md](docs/ui/playground.md))
+  at `/playground`. Pick a registered prompt, fill its `{{variables}}`,
+  choose a provider/model, click Run, watch the response stream back
+  via SSE. Inline template edits, vision-model image attachments,
+  in-memory run history, and **Save as eval case** writes a JSONL line
+  under `./.fastaiagent/datasets/` that loads via
+  `Dataset.from_jsonl()`. Every run emits a span tagged
+  `fastaiagent.source = "playground"` so playground experiments share
+  the same observability surface as production runs. New endpoints:
+  `GET /api/playground/models`, `POST /api/playground/run`,
+  `POST /api/playground/stream` (SSE), `POST /api/playground/save-as-eval`.
+  See [`examples/49_prompt_playground.py`](examples/49_prompt_playground.py).
+- **Agent Dependency Graph** ([docs/ui/agent-dependencies.md](docs/ui/agent-dependencies.md))
+  on `/agents/{name}` under a new **Dependencies** tab. React Flow +
+  dagre canvas of the agent's static structure: tools, knowledge bases,
+  prompts, guardrails, model — all clickable with detail panels and
+  click-through to the dependency's own page. Tools the LLM has called
+  but weren't registered render in amber so hallucinated tool names are
+  visible at a glance. **Supervisors** render workers as sub-agent
+  subtrees; **Swarms** render peers as siblings with handoff edges.
+  Backed by a new `GET /api/agents/{name}/dependencies` endpoint that
+  walks `ctx.runners` (with span-derived fallback for unregistered
+  agents). See [`examples/50_agent_dependencies.py`](examples/50_agent_dependencies.py).
+- **Guardrail Event Detail** ([docs/ui/guardrail-events.md](docs/ui/guardrail-events.md))
+  at `/guardrail-events/{event_id}`. Three-panel view: *what triggered
+  it*, *which rule matched*, *what happened next* — with
+  before/after diff for filtered events, judge prompt + response inline
+  for `llm_judge` rules, and an execution-context section showing the
+  surrounding span timeline plus other guardrails that ran on the same
+  content. **Mark as false positive** flips a flag stored on the event
+  row that persists across refreshes and feeds the new
+  `FP: yes / FP: no` filter. The list page gains `type` and `position`
+  filters too. Schema bumped to **v5** (adds `false_positive` +
+  `false_positive_at` columns to `guardrail_events`, idempotent on
+  existing v4 DBs). New endpoints:
+  `GET /api/guardrail-events/{event_id}`,
+  `PATCH /api/guardrail-events/{event_id}/false-positive`. The Trace
+  Detail page's *Scores* card now links straight to the new detail
+  page. See [`examples/51_guardrail_events.py`](examples/51_guardrail_events.py).
+
+### Added — discoverability of registered runners
+
+`/api/agents` and `/api/workflows` now also list runners registered via
+`build_app(runners=[...])` even before they have produced any spans.
+This means a Supervisor or Swarm registered for the topology view shows
+up on the Agents directory + Workflows list immediately, not only after
+the first run. The existing Agent detail page also renders for
+registered-but-unrun agents so the new Dependencies tab is reachable
+from a fresh registration.
+
+### Added — Prompt CRUD: delete
+
+`DELETE /api/prompts/{slug}` removes a prompt, every version, and every
+alias from `local.db`. Project-scoped (only the active project's row is
+touched), 403 when the registry is external (matches PUT semantics),
+404 on miss. Frontend gets a destructive **Delete** button on the
+prompt detail page with a `<ConfirmDialog>` and post-delete navigation
+back to the list. Trace history that referenced the prompt is left
+intact — historical traces keep showing the slug they ran with.
+
+### Fixed
+
+- Prompt save (`PUT /api/prompts/{slug}`) now stamps new versions with
+  the AppContext's `project_id` instead of the cwd-derived
+  `safe_get_project_id()` fallback. Previously a save under one project
+  could land in another, becoming invisible to the editor that just
+  saved it. `SQLiteStorage.save_prompt(prompt, project_id=...)` and
+  `PromptRegistry.register(..., project_id=...)` accept an explicit
+  override; the UI route forwards `ctx.project_id`.
+
 ## [1.2.0] - 2026-05-01
 
 ### Added — Sprint 1: Local UI

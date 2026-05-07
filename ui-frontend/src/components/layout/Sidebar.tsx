@@ -8,6 +8,8 @@ import {
   FileText,
   GitBranch,
   LayoutDashboard,
+  ListChecks,
+  Play,
   Shield,
   TrendingUp,
 } from "lucide-react";
@@ -44,11 +46,17 @@ const SECTIONS: NavSection[] = [
   },
   {
     label: "// EVALUATION",
-    items: [{ to: "/evals", label: "Eval Runs", icon: TrendingUp }],
+    items: [
+      { to: "/evals", label: "Eval Runs", icon: TrendingUp },
+      { to: "/datasets", label: "Datasets", icon: ListChecks },
+    ],
   },
   {
     label: "// PROMPT REGISTRY",
-    items: [{ to: "/prompts", label: "Prompts", icon: FileText }],
+    items: [
+      { to: "/prompts", label: "Prompts", icon: FileText },
+      { to: "/playground", label: "Playground", icon: Play },
+    ],
   },
   {
     label: "// KNOWLEDGE",

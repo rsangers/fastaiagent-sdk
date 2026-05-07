@@ -6,7 +6,7 @@ The only SDK with **Agent Replay** — fork-and-rerun debugging — and a
 
 Works standalone or connected to the [FastAIAgent Platform](https://fastaiagent.net) for visual editing, production monitoring, and team collaboration.
 
-[![PyPI](https://img.shields.io/pypi/v/fastaiagent?v=1.2.0)](https://pypi.org/project/fastaiagent/)
+[![PyPI](https://img.shields.io/pypi/v/fastaiagent?v=1.7.0)](https://pypi.org/project/fastaiagent/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 [![Tests](https://github.com/fastaifoundry/fastaiagent-sdk/actions/workflows/ci.yml/badge.svg)](https://github.com/fastaifoundry/fastaiagent-sdk/actions)
 [![Python](https://img.shields.io/pypi/pyversions/fastaiagent)](https://pypi.org/project/fastaiagent/)
@@ -34,19 +34,35 @@ print(result.output)
 print(result.trace_id)  # every run is traced — use this ID for replay/debugging
 ```
 
+### Build a Deep Research Agent in one file
+
+Long-horizon research agents (the now-canonical *Scope → parallel Research → Write* pattern popularized by Open Deep Research) are a flagship template:
+
+```sh
+cd examples/deep-research-agent
+pip install -r requirements.txt
+export TAVILY_API_KEY=...   # optional — falls back to a local mock corpus
+python agent.py --topic "Current state of MCP server adoption"
+```
+
+Sub-researchers run in parallel via `asyncio.gather`, each in its own context window; the writer composes one coherent Markdown report. Plan and findings are persisted as structured spans under `fastaiagent.research.*` for replay / inspection. See [`examples/deep-research-agent/`](examples/deep-research-agent/) and the [Templates docs](https://docs.fastaiagent.net/flagships/deep-research-agent/).
+
 ## Multimodal — images and PDFs as first-class inputs
 
 ```python
+from pathlib import Path
 from fastaiagent import Agent, LLMClient, Image, PDF
 
 agent = Agent(name="claims", llm=LLMClient(provider="anthropic", model="claude-sonnet-4-20250514"))
 
-result = agent.run([
-    "Compare the photo to the policy and assess the claim.",
-    Image.from_file("damage.jpg"),
-    PDF.from_file("policy.pdf"),
-])
-print(result.output)
+# Drop the photo and policy alongside this script to run the example.
+if Path("damage.jpg").exists() and Path("policy.pdf").exists():
+    result = agent.run([
+        "Compare the photo to the policy and assess the claim.",
+        Image.from_file("damage.jpg"),
+        PDF.from_file("policy.pdf"),
+    ])
+    print(result.output)
 ```
 
 The same code works against OpenAI, Azure, Anthropic, Bedrock, and Ollama —
@@ -166,6 +182,121 @@ Same pattern works for `Swarm` and `Supervisor`. See
 and [docs/ui/workflow-visualization.md](https://github.com/fastaifoundry/fastaiagent-sdk/blob/main/docs/ui/workflow-visualization.md)
 for the full reference.
 
+### Iterate on prompts in the browser — Prompt Playground
+
+The **Prompt Playground** at `/playground` is the inner-loop iteration
+surface for prompts: pick one from the registry, fill in its
+`{{variables}}`, choose a provider/model, click **Run**, watch the
+response stream back token-by-token. Edit the template inline for
+one-off experiments, attach an image for vision models, then click
+**Save as eval case** to append the input/output pair to a JSONL
+dataset that loads directly via `Dataset.from_jsonl()`. Every run emits
+a trace tagged `fastaiagent.source = "playground"` so playground
+experiments share the same observability surface as production runs.
+
+![FastAIAgent Local UI — Prompt Playground](https://raw.githubusercontent.com/fastaifoundry/fastaiagent-sdk/main/docs/ui/screenshots/sprint2-3-playground-streamed-response.png)
+
+See [docs/ui/playground.md](https://github.com/fastaifoundry/fastaiagent-sdk/blob/main/docs/ui/playground.md)
+and [examples/49_prompt_playground.py](https://github.com/fastaifoundry/fastaiagent-sdk/blob/main/examples/49_prompt_playground.py)
+for the walkthrough.
+
+### See what your agent is made of — Agent Dependency Graph
+
+The **Dependencies** tab on any `/agents/{name}` page renders a
+structural graph of the agent: every tool, knowledge base, prompt,
+guardrail, and model appears as a node radiating out from the agent
+centre. Tools that the LLM has called but weren't registered show up in
+amber so hallucinated tool names are visible at a glance. For
+**Supervisors** every Worker appears as a sub-agent with its own
+subtree; for **Swarms** peers appear as siblings with handoff edges.
+Click any node to inspect its details and jump to its own page.
+
+![FastAIAgent Local UI — Agent Dependency Graph](https://raw.githubusercontent.com/fastaifoundry/fastaiagent-sdk/main/docs/ui/screenshots/sprint2-4-agent-dependency-graph.png)
+
+See [docs/ui/agent-dependencies.md](https://github.com/fastaifoundry/fastaiagent-sdk/blob/main/docs/ui/agent-dependencies.md)
+and [examples/50_agent_dependencies.py](https://github.com/fastaifoundry/fastaiagent-sdk/blob/main/examples/50_agent_dependencies.py)
+for the walkthrough.
+
+### Debug what your guardrails did — Guardrail Event Detail
+
+Every guardrail firing already shows up on `/guardrails`. Click any row
+to open its **detail page** with three panels — *what triggered it*,
+*which rule matched*, *what happened next* — plus an execution-context
+timeline of the surrounding spans and the other guardrails that ran on
+the same content. For `filtered` events the third panel renders a
+before/after diff of the rewritten content; for `llm_judge` rules it
+shows the judge prompt + response inline. A **Mark as false positive**
+button flips a flag stored on the event row so you can curate signal
+vs. noise without ever editing the DB — and a new `FP: yes / FP: no`
+filter on the list page hides the noise once you've marked it.
+
+![FastAIAgent Local UI — Guardrail Event Detail](https://raw.githubusercontent.com/fastaifoundry/fastaiagent-sdk/main/docs/ui/screenshots/sprint2-7-guardrail-detail-blocked.png)
+
+See [docs/ui/guardrail-events.md](https://github.com/fastaifoundry/fastaiagent-sdk/blob/main/docs/ui/guardrail-events.md)
+and [examples/51_guardrail_events.py](https://github.com/fastaifoundry/fastaiagent-sdk/blob/main/examples/51_guardrail_events.py)
+for the walkthrough.
+
+### Compare any two traces — Trace Comparison
+
+Generalises Replay's "original vs forked" diff to *any* two traces, so
+you can answer "why did Monday's run differ from Friday's?", A/B-test
+two prompts on the same input, or spot a regression after a model
+change. Multi-select two rows on `/traces` → **Compare** in the action
+bar; or use **Compare with…** on any trace detail page. The view
+shows summary delta cards (duration, tokens, cost, span count) over a
+span-aligned table — server-side alignment matches by name first then
+position, classifying each row as `same` / `slower` / `faster` /
+`different output` / `new in A` / `new in B`. Click any row to expand
+side-by-side input / output / attributes diffs powered by
+`react-diff-viewer-continued`. URL is bookmarkable:
+`/traces/compare?a=<id>&b=<id>`.
+
+![FastAIAgent Local UI — Trace Comparison](https://raw.githubusercontent.com/fastaifoundry/fastaiagent-sdk/main/docs/ui/screenshots/sprint3-2-trace-compare-summary.png)
+
+See [docs/ui/trace-comparison.md](https://github.com/fastaifoundry/fastaiagent-sdk/blob/main/docs/ui/trace-comparison.md)
+and [examples/52_trace_compare.py](https://github.com/fastaifoundry/fastaiagent-sdk/blob/main/examples/52_trace_compare.py)
+for the walkthrough.
+
+### Curate eval cases inline — Eval Dataset Editor
+
+Datasets stay JSONL on disk (same files `Dataset.from_jsonl()` already
+loads) — but the editor at `/datasets` replaces the script-edit-rerun
+loop with point-and-click CRUD. Add, edit, duplicate, delete cases;
+upload images for multimodal cases (the typed-parts shape is preserved
+on disk so cases stay framework-runnable); import / export JSONL with
+line-numbered errors on bad input; and **Run eval** kicks off the
+existing eval framework against the dataset and surfaces the resulting
+`run_id` in `/evals`. The Playground's *Save as eval case* button now
+combos over existing datasets with a `+ New` escape hatch so the
+inner-loop iteration feeds outer-loop curation without copy-paste.
+
+![FastAIAgent Local UI — Eval Dataset Editor](https://raw.githubusercontent.com/fastaifoundry/fastaiagent-sdk/main/docs/ui/screenshots/sprint3-6-dataset-detail.png)
+
+See [docs/ui/datasets.md](https://github.com/fastaifoundry/fastaiagent-sdk/blob/main/docs/ui/datasets.md)
+and [examples/53_dataset_editor.py](https://github.com/fastaifoundry/fastaiagent-sdk/blob/main/examples/53_dataset_editor.py)
+for the walkthrough.
+
+### Find any trace — Richer Trace Filtering
+
+The Traces filter bar is now production-grade. **FTS5-backed
+full-text search** across LLM prompts and responses
+(`gen_ai.prompt`, `gen_ai.response.text`, with `fastaiagent.*`
+namespaced fallbacks) — sub-second on 1k spans, regression-tested,
+with LIKE fallback for legacy DBs. **Custom date-range picker**
+(`react-day-picker`) alongside the quick ranges (15m, 1h, 24h, 7d,
+**30d**, All). **More filters** disclosure with duration and cost
+ranges. **Saved filter presets** (project-scoped) — capture every
+active filter, name it, one-click reapply. **300 ms debounced**
+search. And **URL state**: every active filter mirrors into
+`?key=value` query params, so refresh, bookmark, share, and
+back/forward all preserve filter state.
+
+![FastAIAgent Local UI — Richer Trace Filtering](https://raw.githubusercontent.com/fastaifoundry/fastaiagent-sdk/main/docs/ui/screenshots/sprint3-9-filters-expanded.png)
+
+See [docs/ui/trace-filters.md](https://github.com/fastaifoundry/fastaiagent-sdk/blob/main/docs/ui/trace-filters.md)
+and [examples/54_trace_filters.py](https://github.com/fastaifoundry/fastaiagent-sdk/blob/main/examples/54_trace_filters.py)
+for the walkthrough.
+
 ### Other Local UI surfaces
 
 - **Multimodal trace rendering** — image thumbnails and PDF cards
@@ -212,16 +343,43 @@ print(results.summary())
 # correctness: 92% | relevance: 88%
 ```
 
-## Trace any agent — yours or LangChain/CrewAI
+## Works with LangGraph, CrewAI, PydanticAI — universal harness
+
+Don't rewrite your existing agents. **One line** and they get FastAIAgent's
+full Local UI, eval framework, guardrails, prompt registry, and KB on top.
 
 ```python
-import fastaiagent
-fastaiagent.integrations.langchain.enable()
+# LangChain / LangGraph
+from fastaiagent.integrations import langchain as lc
+lc.enable()
+result = compiled_graph.invoke({"messages": [HumanMessage("...")]})
 
-# Your existing LangChain agent, now with full tracing
-result = langchain_agent.invoke({"input": "..."})
-# → Traces stored locally or pushed to FastAIAgent Platform
+# CrewAI
+from fastaiagent.integrations import crewai as ca
+ca.enable()
+result = crew.kickoff(inputs={"input": "..."})
+
+# PydanticAI
+from fastaiagent.integrations import pydanticai as pa
+pa.enable()
+result = agent.run_sync("...")
 ```
+
+After `enable()`, every LLM call, tool call, retrieval, and graph step
+lands in `.fastaiagent/local.db` and renders in the Local UI side-by-side
+with native FastAIAgent traces. The same Local UI shows them all — filter
+by framework with the free-text input on the Traces page.
+
+The harness also gives you the per-framework helpers `as_evaluable()`,
+`with_guardrails()`, `prompt_from_registry()`, `kb_as_retriever()` /
+`kb_as_tool()`, and `register_agent()` — see the
+[universal harness overview](docs/integrations/overview.md) and the
+[per-framework guides](docs/integrations/) for the full feature matrix.
+
+What the harness *can't* give you (and why): Replay (fork-and-rerun),
+durability (checkpoint-resumable runs), and suspending HITL all need
+execution control of the framework's state machine. Build new
+workflows that need those features natively in FastAIAgent.
 
 ## Build agents with guardrails and cyclic workflows
 
@@ -351,17 +509,23 @@ Default `LocalKB` ships with FAISS + BM25 + SQLite — zero setup. Point at Qdra
 from fastaiagent.kb import LocalKB
 from fastaiagent.kb.backends.qdrant import QdrantVectorStore
 
-kb = LocalKB(
-    name="product-docs",
-    search_type="vector",
-    vector_store=QdrantVectorStore(
-        url="http://localhost:6333",
-        collection="product-docs",
-        dimension=1536,
-    ),
-)
-kb.add("docs/")
-results = kb.search("refund policy", top_k=5)
+# Requires a running Qdrant at http://localhost:6333 — run with
+# `docker run -p 6333:6333 qdrant/qdrant`. Wrapped in a try so the
+# README snippet test passes when Qdrant isn't reachable.
+try:
+    kb = LocalKB(
+        name="product-docs",
+        search_type="vector",
+        vector_store=QdrantVectorStore(
+            url="http://localhost:6333",
+            collection="product-docs",
+            dimension=1536,
+        ),
+    )
+    kb.add("docs/")
+    results = kb.search("refund policy", top_k=5)
+except Exception as e:
+    print(f"Qdrant unavailable — start the server first: {e}")
 ```
 
 Adapters shipped: **FAISS**, **BM25**, **SQLite** (defaults), **Qdrant** (`fastaiagent[qdrant]`), **Chroma** (`fastaiagent[chroma]`). Write your own against the `VectorStore` / `KeywordStore` / `MetadataStore` protocols — see [docs/knowledge-base/backends.md](docs/knowledge-base/backends.md).
@@ -417,9 +581,14 @@ ctx = RunContext(state=AppState(db=db, user_id="u-1", company="Acme"))
 result = supervisor.run("Show my open tickets and billing", context=ctx)
 
 # Stream the supervisor's response
-async for event in supervisor.astream("Help me", context=ctx):
-    if isinstance(event, TextDelta):
-        print(event.text, end="")
+import asyncio
+
+async def stream_supervisor() -> None:
+    async for event in supervisor.astream("Help me", context=ctx):
+        if isinstance(event, TextDelta):
+            print(event.text, end="")
+
+asyncio.run(stream_supervisor())
 ```
 
 ## Connect to FastAIAgent Platform (optional)

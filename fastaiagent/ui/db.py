@@ -17,7 +17,7 @@ from pathlib import Path
 from fastaiagent._internal.config import get_config
 from fastaiagent._internal.storage import SQLiteHelper
 
-CURRENT_SCHEMA_VERSION = 4
+CURRENT_SCHEMA_VERSION = 8
 
 # A migration step is either a SQL string or a callable that takes the
 # ``SQLiteHelper`` and runs whatever logic it needs (e.g., gated
@@ -59,6 +59,8 @@ _PROJECT_TABLES = (
     "eval_runs",
     "eval_cases",
     "guardrail_events",
+    "external_agents",
+    "external_agent_attachments",
 )
 
 
@@ -103,6 +105,166 @@ def _v4_backfill_project_id(db: SQLiteHelper) -> None:
             f"UPDATE {table} SET project_id = ? WHERE project_id = ''",
             (pid,),
         )
+
+
+def _v6_add_span_fts(db: SQLiteHelper) -> None:
+    """Sprint 3 — full-text search across span LLM prompts/responses.
+
+    Creates a FTS5 virtual table mirroring two extracted JSON fields per
+    span (``gen_ai.prompt`` and ``gen_ai.response.text``), plus three
+    triggers that keep the FTS table in sync as spans are
+    inserted/updated/deleted. Existing rows are backfilled in a single
+    ``INSERT … SELECT`` so the migration is fast even on million-span
+    DBs.
+
+    Skipped when:
+      * The ``spans`` table doesn't exist (legacy checkpoint-only DBs).
+      * The SQLite build was compiled without FTS5 — ``CREATE VIRTUAL
+        TABLE … USING fts5`` raises ``OperationalError`` and we treat
+        that as "search degrades to LIKE" rather than failing the whole
+        migration.
+
+    Postgres parity: the UI's read tables (spans/eval_runs/etc.) are
+    SQLite-only in this repo. The Postgres deployment is currently
+    checkpointer-only (see ``checkpointers/migrations/postgres_v1.sql``).
+    When the read side moves to Postgres, the equivalent index is::
+
+        CREATE INDEX idx_spans_attributes_fts
+            ON fastaiagent.spans
+            USING gin (to_tsvector('english', attributes::text));
+
+    Add it to the Postgres migration sibling at that point.
+    """
+    rows = db.fetchall(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='spans'"
+    )
+    if not rows:
+        return
+
+    try:
+        db.execute(
+            """CREATE VIRTUAL TABLE IF NOT EXISTS span_fts USING fts5(
+                trace_id,
+                span_id UNINDEXED,
+                name,
+                input_text,
+                output_text,
+                tokenize = 'unicode61'
+            )"""
+        )
+    except Exception:
+        # SQLite without FTS5 — leave the LIKE-fallback path in
+        # ``list_traces`` doing its job.
+        return
+
+    db.execute(
+        """CREATE TRIGGER IF NOT EXISTS spans_fts_ai
+           AFTER INSERT ON spans BEGIN
+               INSERT INTO span_fts(trace_id, span_id, name, input_text, output_text)
+               VALUES (
+                   new.trace_id,
+                   new.span_id,
+                   new.name,
+                   COALESCE(json_extract(new.attributes, '$."gen_ai.prompt"'),
+                            json_extract(new.attributes, '$."fastaiagent.gen_ai.prompt"'),
+                            ''),
+                   COALESCE(json_extract(new.attributes, '$."gen_ai.response.text"'),
+                            json_extract(new.attributes, '$."gen_ai.completion"'),
+                            json_extract(new.attributes, '$."fastaiagent.gen_ai.response.text"'),
+                            '')
+               );
+           END"""
+    )
+    db.execute(
+        """CREATE TRIGGER IF NOT EXISTS spans_fts_ad
+           AFTER DELETE ON spans BEGIN
+               DELETE FROM span_fts WHERE span_id = old.span_id;
+           END"""
+    )
+    db.execute(
+        """CREATE TRIGGER IF NOT EXISTS spans_fts_au
+           AFTER UPDATE ON spans BEGIN
+               DELETE FROM span_fts WHERE span_id = old.span_id;
+               INSERT INTO span_fts(trace_id, span_id, name, input_text, output_text)
+               VALUES (
+                   new.trace_id,
+                   new.span_id,
+                   new.name,
+                   COALESCE(json_extract(new.attributes, '$."gen_ai.prompt"'),
+                            json_extract(new.attributes, '$."fastaiagent.gen_ai.prompt"'),
+                            ''),
+                   COALESCE(json_extract(new.attributes, '$."gen_ai.response.text"'),
+                            json_extract(new.attributes, '$."gen_ai.completion"'),
+                            json_extract(new.attributes, '$."fastaiagent.gen_ai.response.text"'),
+                            '')
+               );
+           END"""
+    )
+
+    # Bulk backfill of any pre-existing rows. Safe to re-run because we
+    # first wipe span_fts — the rebuild is cheap and avoids duplicates
+    # when an admin re-runs init_local_db on a populated DB after an
+    # external schema reset.
+    existing = db.fetchone("SELECT COUNT(*) AS n FROM span_fts")
+    if existing and (existing.get("n") or 0) == 0:
+        db.execute(
+            """INSERT INTO span_fts(trace_id, span_id, name, input_text, output_text)
+               SELECT
+                   trace_id,
+                   span_id,
+                   name,
+                   COALESCE(json_extract(attributes, '$."gen_ai.prompt"'),
+                            json_extract(attributes, '$."fastaiagent.gen_ai.prompt"'),
+                            ''),
+                   COALESCE(json_extract(attributes, '$."gen_ai.response.text"'),
+                            json_extract(attributes, '$."gen_ai.completion"'),
+                            json_extract(attributes, '$."fastaiagent.gen_ai.response.text"'),
+                            '')
+               FROM spans"""
+        )
+
+
+def _v6_add_saved_filters_project(db: SQLiteHelper) -> None:
+    """Sprint 3 — make the v1 saved_filters table project-scoped.
+
+    The table existed since v1 but was never used by any code path.
+    Sprint 3 wires it up via ``/api/filter-presets``; reusing the
+    existing schema avoids a parallel ``filter_presets`` table.
+    """
+    rows = db.fetchall(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='saved_filters'"
+    )
+    if not rows:
+        return
+    _add_column_if_missing(db, "saved_filters", "project_id", "TEXT NOT NULL DEFAULT ''")
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_saved_filters_project "
+        "ON saved_filters(project_id)"
+    )
+
+
+def _v5_add_false_positive_columns(db: SQLiteHelper) -> None:
+    """Annotate guardrail events as false positives.
+
+    Two columns:
+      * ``false_positive`` — 0/1 flag set by the developer via the UI's
+        "Mark as false positive" button.
+      * ``false_positive_at`` — ISO timestamp of the most recent toggle.
+
+    The columns are nullable / default 0 so historical events stay valid
+    without a backfill. Toggling and untoggling both flow through the
+    same PATCH endpoint, which keeps the timestamp current.
+    """
+    rows = db.fetchall(
+        "SELECT name FROM sqlite_master WHERE type='table' "
+        "AND name='guardrail_events'"
+    )
+    if not rows:
+        return
+    _add_column_if_missing(
+        db, "guardrail_events", "false_positive", "INTEGER DEFAULT 0"
+    )
+    _add_column_if_missing(db, "guardrail_events", "false_positive_at", "TEXT")
 
 
 def _v4_create_project_indexes(db: SQLiteHelper) -> None:
@@ -324,6 +486,88 @@ _MIGRATIONS: dict[int, list[_Step]] = {
         # not have a ``spans`` table at all, and ``IF NOT EXISTS`` on
         # the index doesn't protect against the table being missing.
         _v4_create_project_indexes,
+    ],
+    5: [
+        # Sprint 2 — Guardrail Event Detail. The "Mark as false positive"
+        # button records its annotation directly on the existing event
+        # row (rather than a side table) so historical data remains
+        # editable in place and so the list endpoint can filter on
+        # ``false_positive`` without a join.
+        _v5_add_false_positive_columns,
+    ],
+    6: [
+        # Sprint 3 — Richer Trace Filtering.
+        #
+        # 1. ``span_fts`` (FTS5 virtual table) + sync triggers + bulk
+        #    backfill so ``/api/traces?q=...`` matches against extracted
+        #    LLM prompt/response text instead of LIKE on JSON blobs.
+        # 2. Project-scope the v1 ``saved_filters`` table so the new
+        #    ``/api/filter-presets`` endpoints can be project-isolated
+        #    without a parallel table.
+        _v6_add_span_fts,
+        _v6_add_saved_filters_project,
+    ],
+    7: [
+        # Sprint 4 — Universal harness external-agent registry.
+        #
+        # ``register_agent()`` and the harness auto-attachment helpers
+        # write into these two tables. The ``/api/agents/{name}/dependencies``
+        # endpoint merges them with the in-memory ``ctx.runners`` lookup
+        # so external agents (LangGraph, CrewAI, PydanticAI) show up in
+        # the dependency-graph UI alongside native runners.
+        """CREATE TABLE IF NOT EXISTS external_agents (
+            name           TEXT PRIMARY KEY,
+            framework      TEXT NOT NULL,
+            model          TEXT,
+            provider       TEXT,
+            system_prompt  TEXT,
+            topology_json  TEXT DEFAULT '{}',
+            metadata_json  TEXT DEFAULT '{}',
+            created_at     TEXT NOT NULL,
+            updated_at     TEXT NOT NULL,
+            project_id     TEXT NOT NULL DEFAULT ''
+        )""",
+        """CREATE TABLE IF NOT EXISTS external_agent_attachments (
+            attachment_id  TEXT PRIMARY KEY,
+            agent_name     TEXT NOT NULL,
+            kind           TEXT NOT NULL,
+            ref_name       TEXT NOT NULL,
+            position       TEXT,
+            version        TEXT,
+            metadata_json  TEXT DEFAULT '{}',
+            created_at     TEXT NOT NULL,
+            project_id     TEXT NOT NULL DEFAULT ''
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_ext_agents_framework "
+        "ON external_agents(framework)",
+        "CREATE INDEX IF NOT EXISTS idx_ext_attach_agent "
+        "ON external_agent_attachments(agent_name)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_ext_attach "
+        "ON external_agent_attachments(agent_name, kind, ref_name, position)",
+    ],
+    8: [
+        # Trace Learning Loop — durable per-user/per-project/per-agent facts
+        # extracted offline from completed traces by ``fastaiagent learn``.
+        # Re-injected into future runs via ``PersistentFactBlock``. The
+        # ``superseded_by`` chain encodes conflict-resolution by recency
+        # (newest fact wins; older row marks itself superseded), so we keep
+        # the audit trail rather than deleting.
+        """CREATE TABLE IF NOT EXISTS learned_memory (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            scope           TEXT NOT NULL,
+            scope_id        TEXT NOT NULL DEFAULT '',
+            fact            TEXT NOT NULL,
+            source_trace_id TEXT,
+            confidence      REAL DEFAULT 1.0,
+            created_at      REAL NOT NULL,
+            superseded_by   INTEGER,
+            project_id      TEXT NOT NULL DEFAULT '',
+            UNIQUE(scope, scope_id, fact, project_id)
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_learned_memory_scope "
+        "ON learned_memory(scope, scope_id, project_id)",
+        "CREATE INDEX IF NOT EXISTS idx_learned_memory_created "
+        "ON learned_memory(created_at)",
     ],
 }
 

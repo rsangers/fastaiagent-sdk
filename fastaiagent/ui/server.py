@@ -8,6 +8,7 @@ auth file, and ``--no-auth`` flag. ``uvicorn`` then serves it.
 from __future__ import annotations
 
 import importlib.resources as resources
+import logging
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -25,16 +26,22 @@ from fastaiagent.ui.routes import (
     agents,
     analytics,
     auth,
+    datasets,
     evals,
     executions,
+    filter_presets,
     guardrails,
     kb,
+    learned_memory,
     overview,
+    playground,
     prompts,
     replay,
     traces,
     workflows,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _static_dir() -> Path | None:
@@ -45,7 +52,7 @@ def _static_dir() -> Path | None:
         if packaged.is_dir():
             return Path(str(packaged))
     except (ModuleNotFoundError, AttributeError, FileNotFoundError):
-        pass
+        logger.debug("Packaged static assets not found, falling back to sibling dir", exc_info=True)
     # Fall back to the sibling of this file (editable installs).
     candidate = Path(__file__).parent / "static"
     return candidate if candidate.exists() else None
@@ -117,6 +124,10 @@ def build_app(
         kb.router,
         workflows.router,
         executions.router,
+        playground.router,
+        datasets.router,
+        filter_presets.router,
+        learned_memory.router,
     ):
         app.include_router(r)
 

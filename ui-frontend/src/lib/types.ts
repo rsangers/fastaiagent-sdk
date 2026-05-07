@@ -18,6 +18,10 @@ export interface TraceRow {
   total_tokens: number | null;
   runner_type: RunnerType;
   runner_name: string | null;
+  // Source framework drawn from ``fastaiagent.framework`` on the root
+  // span. Free-text — any value the harness or a custom instrumentation
+  // has stamped survives a trip through the API as-is.
+  framework?: string | null;
 }
 
 export interface TracesPage {
@@ -88,6 +92,138 @@ export interface ComparisonResult {
   original_steps: ReplayStep[];
   new_steps: ReplayStep[];
   diverged_at: number | null;
+}
+
+// ---------------------------------------------------------------------------
+// Trace Comparison (Sprint 3)
+// ---------------------------------------------------------------------------
+
+export type CompareMatchKind =
+  | "same"
+  | "slower"
+  | "faster"
+  | "different_output"
+  | "new_in_a"
+  | "new_in_b";
+
+export interface CompareSpanSummary {
+  span_id: string;
+  name: string;
+  status: string;
+  start_time: string;
+  end_time: string;
+  duration_ms: number | null;
+}
+
+export interface CompareAlignmentRow {
+  index: number;
+  span_a: CompareSpanSummary | null;
+  span_b: CompareSpanSummary | null;
+  match: CompareMatchKind;
+  delta_ms: number | null;
+}
+
+export interface CompareTraceHalf {
+  trace_id: string;
+  name: string;
+  status: string;
+  start_time: string;
+  end_time: string | null;
+  agent_name: string | null;
+  thread_id: string | null;
+  total_cost_usd: number | null;
+  total_tokens: number | null;
+  span_count: number;
+  duration_ms: number | null;
+  runner_type: RunnerType;
+  runner_name: string | null;
+  spans: SpanRow[];
+}
+
+export interface CompareSummary {
+  duration_delta_ms: number | null;
+  tokens_delta: number | null;
+  cost_delta_usd: number | null;
+  spans_delta: number;
+  time_apart_seconds: number | null;
+}
+
+export interface CompareTracesResponse {
+  trace_a: CompareTraceHalf;
+  trace_b: CompareTraceHalf;
+  alignment: CompareAlignmentRow[];
+  summary: CompareSummary;
+}
+
+// ---------------------------------------------------------------------------
+// Eval Dataset Editor (Sprint 3)
+// ---------------------------------------------------------------------------
+
+export interface DatasetSummary {
+  name: string;
+  case_count: number;
+  modified_at: string;
+  created_at: string;
+  has_multimodal: boolean;
+}
+
+export interface DatasetCaseInputPart {
+  type: "text" | "image" | "pdf";
+  text?: string;
+  path?: string;
+  url?: string;
+}
+
+export type DatasetCaseInput = string | DatasetCaseInputPart[];
+
+export interface DatasetCase {
+  index: number;
+  input: DatasetCaseInput;
+  expected_output: unknown | null;
+  tags: string[];
+  metadata: Record<string, unknown>;
+}
+
+export interface DatasetDetail {
+  name: string;
+  cases: DatasetCase[];
+}
+
+export interface CaseBody {
+  input: DatasetCaseInput;
+  expected_output?: unknown;
+  tags?: string[];
+  metadata?: Record<string, unknown>;
+}
+
+export interface DatasetImageUploadResult {
+  path: string;
+  filename: string;
+  size_bytes: number;
+}
+
+export interface DatasetImportResult {
+  name: string;
+  imported: number;
+  total: number;
+}
+
+export interface DatasetRunEvalResult {
+  run_id: string;
+  pass_rate: number | null;
+  pass_count: number;
+  fail_count: number;
+}
+
+// ---------------------------------------------------------------------------
+// Filter presets (Sprint 3)
+// ---------------------------------------------------------------------------
+
+export interface FilterPreset {
+  id: string;
+  name: string;
+  filters: TraceFilters;
+  created_at: string;
 }
 
 export interface EvalRunRow {
@@ -307,6 +443,8 @@ export interface GuardrailEvent {
   agent_name: string | null;
   timestamp: string | null;
   metadata: Record<string, unknown>;
+  false_positive: boolean;
+  false_positive_at: string | null;
 }
 
 export interface GuardrailEventsPage {
@@ -314,6 +452,40 @@ export interface GuardrailEventsPage {
   total: number;
   page: number;
   page_size: number;
+}
+
+// Sprint 2 — Guardrail Event Detail
+export interface GuardrailTrigger {
+  kind: "agent_input" | "agent_output" | "tool_call" | "tool_result" | "unknown";
+  text: string | null;
+  content_type: string;
+  span_name?: string;
+  status?: string;
+}
+
+export interface GuardrailContextSpan {
+  span_id: string;
+  name: string;
+  start_time: string | null;
+  end_time: string | null;
+  status: string | null;
+  input: string | null;
+  output: string | null;
+}
+
+export interface GuardrailEventDetail {
+  event: GuardrailEvent;
+  trigger: GuardrailTrigger;
+  context: {
+    spans: GuardrailContextSpan[];
+    sibling_events: GuardrailEvent[];
+  };
+}
+
+export interface FalsePositiveResponse {
+  event_id: string;
+  false_positive: boolean;
+  false_positive_at: string;
 }
 
 export interface AgentSummary {
@@ -342,11 +514,13 @@ export interface TraceFilters {
   thread_id?: string | null;
   runner_type?: RunnerType | null;
   runner_name?: string | null;
+  framework?: string | null;
   since?: string;
   until?: string;
   min_duration_ms?: number;
   max_duration_ms?: number;
   min_cost?: number;
+  max_cost?: number;
   min_tokens?: number;
   page?: number;
   page_size?: number;
@@ -584,4 +758,137 @@ export interface KbLineageResponse {
   retrieval_count: number;
   agents: KbLineageAgent[];
   recent_traces: KbLineageTrace[];
+}
+
+// ---------------------------------------------------------------------------
+// Prompt Playground
+// ---------------------------------------------------------------------------
+
+export interface PlaygroundProviderInfo {
+  provider: string;
+  models: string[];
+  has_key: boolean;
+  env_var: string | null;
+}
+
+export interface PlaygroundModelsResponse {
+  providers: PlaygroundProviderInfo[];
+}
+
+export interface PlaygroundParameters {
+  temperature: number;
+  max_tokens: number;
+  top_p: number;
+}
+
+export interface PlaygroundRunRequest {
+  provider: string;
+  model: string;
+  prompt_template: string;
+  variables: Record<string, string>;
+  system_prompt?: string;
+  parameters: PlaygroundParameters;
+  image_b64?: string;
+  image_media_type?: string;
+}
+
+export interface PlaygroundRunResponse {
+  response: string;
+  model: string;
+  provider: string;
+  latency_ms: number;
+  tokens: { input: number; output: number };
+  cost_usd: number | null;
+  trace_id: string | null;
+  finish_reason: string | null;
+}
+
+export interface PlaygroundDoneMetadata {
+  model: string;
+  provider: string;
+  latency_ms: number;
+  tokens: { input: number; output: number };
+  cost_usd: number | null;
+  trace_id: string | null;
+}
+
+export type PlaygroundStreamEvent =
+  | { event: "token"; text: string }
+  | { event: "done"; metadata: PlaygroundDoneMetadata }
+  | { event: "error"; message: string };
+
+export interface SaveAsEvalRequest {
+  dataset_name: string;
+  input: unknown;
+  expected_output: unknown;
+  system_prompt?: string;
+  model?: string;
+  provider?: string;
+}
+
+export interface SaveAsEvalResponse {
+  dataset_name: string;
+  path: string;
+  line_count: number;
+}
+
+// ---------------------------------------------------------------------------
+// Agent Dependency Graph
+// ---------------------------------------------------------------------------
+
+export interface AgentDepNode {
+  name: string;
+  type: "agent" | "supervisor" | "worker";
+  model: string | null;
+  provider: string | null;
+}
+
+export interface AgentDepTool {
+  name: string;
+  origin: string;
+  registered: boolean;
+  calls: number;
+  success_rate: number;
+  avg_latency_ms: number;
+}
+
+export interface AgentDepKB {
+  name: string;
+  backend: string;
+  documents: number | null;
+  chunks: number | null;
+  unresolved?: boolean;
+}
+
+export interface AgentDepPrompt {
+  name: string;
+  version: string | null;
+  variables: string[];
+  preview?: string;
+}
+
+export interface AgentDepGuardrail {
+  name: string | null;
+  guardrail_type: string | null;
+  position: string | null;
+}
+
+export interface AgentDepHandoff {
+  from: string;
+  to: string;
+}
+
+export interface AgentDependencies {
+  agent: AgentDepNode;
+  tools: AgentDepTool[];
+  knowledge_bases: AgentDepKB[];
+  prompts: AgentDepPrompt[];
+  guardrails: AgentDepGuardrail[];
+  model: { provider: string | null; model: string | null };
+  sub_agents?: AgentDependencies[];
+  peers?: AgentDepNode[];
+  handoffs?: AgentDepHandoff[];
+  parent?: { name: string | null; type: "supervisor" | "swarm" };
+  role?: string;
+  unresolved?: boolean;
 }
